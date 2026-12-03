@@ -88,14 +88,18 @@ the real attachment found in topic 48297 (see §0), producing a correct
 pair for the attachment fetch) confirmed readable via `warcio`'s own
 `ArchiveIterator`.
 
-**Not yet done**: a full `run-warrior3` dress rehearsal against a mock
-tracker + real rsync daemon, the standard this warrior family's other
-projects' SUBMISSION.md documents. The core archiving logic (what
-actually talks to the live, real Tapatalk API and writes WARCs) has been
-live-verified as described above; what's untested here specifically is
-the seesaw/tracker/rsync plumbing around it, which is exercised entirely
-by the stubbed-seesaw `tests/test_pipeline.py` instead. Worth doing
-before a real submission, not done in this pass given scope.
+**`run-warrior3`-equivalent validation: done.** The actual, unmodified
+`run-pipeline3` (seesaw-kit 0.10.3) was run against this project, live,
+end to end, against the real live site -- only the tracker (a local mock
+HTTP server) and the upload target (a local `rsync --daemon`) were
+mocked. One real item (`forum:https://www.tapatalk.com/groups/
+tapatalksupport/mobiquo/mobiquo.php|100`, capped to 2 topics/3 posts each
+via `TAPATALK_MAX_TOPICS`/`TAPATALK_MAX_POSTS_PER_TOPIC` to keep the run
+short) went through the complete pipeline: fetched real topics/posts from
+the live API, archived correctly, produced a real 25,230-byte WARC,
+uploaded it via a real rsync transfer under the correct `<prefix>-<hash>-
+<timestamp>.<project>.<dict_id>.warc.gz` naming convention, and got a
+real tracker `done` confirmation.
 
 ## 3. Still open
 
