@@ -27,6 +27,7 @@ import html
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xmlrpc.client
 
@@ -57,8 +58,47 @@ def decode(value):
     return value
 
 
+import ipaddress as _ipaddress
+import socket as _socket
+
+
+def _is_reserved_ip(ip_str):
+    try:
+        addr = _ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None):
+        addr = addr.ipv4_mapped
+    return (addr.is_private or addr.is_loopback or addr.is_link_local
+            or addr.is_multicast or addr.is_reserved or addr.is_unspecified)
+
+
+def _check_public_url(url):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Unsupported URL scheme or host: %r" % url)
+    host = parsed.hostname
+    if host.lower() in ("localhost", "localhost.localdomain") or host.lower().endswith(".local"):
+        raise ValueError("Blocked reserved host: %s" % host)
+    try:
+        _ipaddress.ip_address(host)
+        if _is_reserved_ip(host):
+            raise ValueError("Blocked reserved IP: %s" % host)
+        return
+    except ValueError as exc:
+        if "Blocked reserved" in str(exc):
+            raise
+    try:
+        for res in _socket.getaddrinfo(host, None):
+            ip = res[4][0]
+            if _is_reserved_ip(ip):
+                raise ValueError("Blocked reserved IP %s for %s" % (ip, host))
+    except _socket.gaierror:
+        pass
+
+
 def _record(warc, target, status, headers, body, request_line=None,
-            request_headers=None, ctype="application/octet-stream"):
+            request_headers=None, ctype="application/octet-stream", ip=None):
     if warc is None:
         return
     status_line = "HTTP/1.1 %d %s" % (status, "OK" if status == 200 else "")
@@ -66,9 +106,11 @@ def _record(warc, target, status, headers, body, request_line=None,
     for k, v in (headers or {}).items():
         head_lines.append("%s: %s" % (k, v))
     http_head = ("\r\n".join(head_lines) + "\r\n\r\n").encode("utf-8", "replace")
-    warc.write_record(
-        "response", target, body, ctype, http_head=http_head,
-        request_line=request_line, request_headers=request_headers)
+    kw = dict(http_head=http_head, request_line=request_line,
+              request_headers=request_headers)
+    if ip is not None:
+        kw["ip"] = ip
+    warc.write_record("response", target, body, ctype, **kw)
 
 
 def xmlrpc_call(api_url, method, params, warc=None, timeout=30,
@@ -87,20 +129,27 @@ def xmlrpc_call(api_url, method, params, warc=None, timeout=30,
         ("Host", host),
         ("Content-Type", "text/xml"),
         ("User-Agent", USER_AGENT),
+        ("Accept-Encoding", "identity"),
         ("Content-Length", str(len(body))),
+        ("Connection", "close"),
     ]
     tries = 0
     while True:
         tries += 1
         req = urllib.request.Request(
             api_url, data=body, method="POST",
-            headers={"Content-Type": "text/xml", "User-Agent": USER_AGENT})
+            headers={"Content-Type": "text/xml", "User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 status = resp.status
                 resp_headers = dict(resp.getheaders())
                 resp_body = resp.read()
+                try:
+                    _rpc_ip = resp.fp.raw._sock.getpeername()[0]
+                except Exception:
+                    _rpc_ip = None
         except urllib.error.HTTPError as exc:
+            _rpc_ip = None
             status = exc.code
             resp_headers = dict(exc.headers or {})
             resp_body = exc.read()
@@ -132,7 +181,7 @@ def xmlrpc_call(api_url, method, params, warc=None, timeout=30,
 
         _record(warc, api_url, status, resp_headers, resp_body,
                  request_line=request_line, request_headers=request_headers,
-                 ctype="application/xml")
+                 ctype="application/xml", ip=_rpc_ip)
         if isinstance(parsed, dict) and parsed.get("result") is False:
             raise ApiError("%s: %s" % (method, parsed.get("result_text") or "failed"))
         return parsed
@@ -145,12 +194,34 @@ def _attachment_url(att):
 
 
 def fetch_attachment(url, warc=None, timeout=30, log=print):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        _check_public_url(url)
+    except ValueError as exc:
+        log("  attachment blocked (%s): %s" % (url, exc))
+        return None, None
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    request_line = "GET %s HTTP/1.1" % path
+    req_hdrs = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
+    request_headers = [
+        ("Host", parsed.netloc),
+        ("User-Agent", USER_AGENT),
+        ("Accept-Encoding", "identity"),
+        ("Connection", "close"),
+    ]
+    ip = None
+    req = urllib.request.Request(url, headers=req_hdrs)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = resp.status
             headers = dict(resp.getheaders())
             body = resp.read()
+            try:
+                ip = resp.fp.raw._sock.getpeername()[0]
+            except Exception:
+                ip = None
     except urllib.error.HTTPError as exc:
         status = exc.code
         headers = dict(exc.headers or {})
@@ -160,7 +231,8 @@ def fetch_attachment(url, warc=None, timeout=30, log=print):
         return None, None
     ctype = headers.get("Content-Type") or headers.get("content-type") or \
         "application/octet-stream"
-    _record(warc, url, status, headers, body, ctype=ctype)
+    _record(warc, url, status, headers, body, request_line=request_line,
+            request_headers=request_headers, ctype=ctype, ip=ip)
     return status, len(body)
 
 
@@ -294,3 +366,27 @@ def discover_forums(api_url, warc=None, log=print):
 
     walk(tree, None)
     return out
+
+
+def archive_topic(api_url, forum_id, topic_id, outlinks_path=None, warc=None,
+                  delay=0.0, log=print):
+    """Archive one topic's posts and attachments."""
+    posts = 0
+    attachments = 0
+    outlinks = set()
+    for post in iter_posts(api_url, topic_id, warc=warc, delay=delay, log=log):
+        posts += 1
+        outlinks.update(extract_outlinks(post.get("post_content")))
+        for att in (post.get("attachments") or []) + (post.get("inlineattachments") or []):
+            u = _attachment_url(att)
+            if not u:
+                continue
+            st, _ = fetch_attachment(u, warc=warc, log=log)
+            time.sleep(delay)
+            if st == 200:
+                attachments += 1
+    if outlinks_path and outlinks:
+        write_outlinks_sidecar(outlinks_path, sorted(outlinks))
+    return {"api_url": api_url, "forum_id": forum_id, "topic_id": topic_id,
+            "posts": posts, "attachments": attachments,
+            "outlinks": len(outlinks)}

@@ -56,7 +56,7 @@ One item is one **sub-forum** within one board (`forum:<api_url>|
 <forum_id>`), not a whole board -- some boards run to hundreds of
 thousands of posts (tapascrape: ~16k API calls for one mid-size board),
 too large for a single tracker item. See the companion
-[`tapatalk-items`](https://github.com/kanuvutiq/tapatalk-items) seeder for
+[`tapatalk-items`](https://github.com/snavorious/tapatalk-items) seeder for
 how sub-forum ids are discovered from a list of board API URLs.
 
 ## What gets archived, per sub-forum

@@ -1,4 +1,4 @@
-# ArchiveTeam/grab-base-df builds a wget-lua + Python 3.9 base and declares
+# ArchiveTeam/grab-base builds a wget-lua + Python 3.9 base and declares
 # `ONBUILD COPY . /grab` + `ONBUILD RUN ... sh warrior-install.sh`, so a
 # project's own Dockerfile is normally just this one line; warrior-install.sh
 # (next to this file) does the project-specific setup. pipeline.py lives at
@@ -7,6 +7,6 @@
 #
 # NOTE: pin this to a specific tag or digest before a real submission --
 # `latest` drifts, and this project has never been built against it.
-FROM atdr.meo.ws/archiveteam/grab-base-df:latest
+FROM atdr.meo.ws/archiveteam/grab-base:nss
 
 LABEL version="20261202.01"
