@@ -306,14 +306,21 @@ def test_movefiles():
         warc_path = ("%(item_dir)s/%(warc_file_base)s.warc.gz") % item
         with open(warc_path, "wb") as fh:
             fh.write(b"not empty")
+        with open(item["data_txt_path"], "w") as fh:
+            fh.write('{"archived": 1}')
         item["data_dir"] = tmp
         P.MoveFiles().process(item)
         want = ("%(data_dir)s/%(warc_file_base)s.warc.gz") % item
         assert os.path.exists(want)
+        # _data.txt must be promoted alongside the WARC, not deleted with the
+        # rest of item_dir -- the real ArchiveTeam convention (confirmed from
+        # pastebin-grab/reddit-grab/etc.'s own live source) uploads both.
+        assert os.path.exists(item["upload_data_txt_path"])
         assert not os.path.isdir(item["item_dir"])
     finally:
         shutil.rmtree(tmp)
-    print("test_pipeline: MoveFiles refuses an empty WARC, then promotes")
+    print("test_pipeline: MoveFiles refuses an empty WARC, then promotes "
+          "both the WARC and its _data.txt sidecar")
 
 
 def test_pipeline_shape():
@@ -348,7 +355,13 @@ def test_at_compliance_extras():
         if isinstance((t.task if isinstance(t, LimitConcurrent) else t), _TrackerTask)
         and "files" in (t.task if isinstance(t, LimitConcurrent) else t).kwargs
     ]
-    assert len(upload_tasks) == 1 and len(upload_tasks[0].kwargs["files"]) == 1
+    # Two files (the WARC + its _data.txt stats sidecar) in ONE upload task,
+    # not one file each or a single-file-only upload: confirmed directly from
+    # pastebin-grab/reddit-grab/egloos-grab/github-grab/recroom-grab's own
+    # real, live `files=[...warc.zst, ..._data.txt]` RsyncUpload -- the
+    # single-file restriction in seesaw only applies to the CurlUpload
+    # fallback none of those real projects (or this one) actually use.
+    assert len(upload_tasks) == 1 and len(upload_tasks[0].kwargs["files"]) == 2
     tmp = tempfile.mkdtemp()
     try:
         warc_path = os.path.join(tmp, "ok.warc.gz")
