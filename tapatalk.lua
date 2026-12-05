@@ -1,0 +1,286 @@
+local urlparse = require("socket.url")
+local http = require("socket.http")
+local https = require("ssl.https")
+local cjson = require("cjson")
+
+local item_dir = os.getenv("item_dir")
+local warc_file_base = os.getenv("warc_file_base")
+local item_map_raw = os.getenv("item_map") or "{}"
+local ok_map, item_map = pcall(cjson.decode, item_map_raw)
+if not ok_map or type(item_map) ~= "table" then
+  item_map = {}
+end
+
+local item_type = nil
+local item_value = nil
+local item_name = nil
+local current_api_url = nil
+local current_forum_id = nil
+
+local downloaded = {}
+local addedtolist = {}
+local abortgrab = false
+local killgrab = false
+local bad_items = {}
+local retry_url = false
+
+local PAGE_SIZE = 50
+local seen_topics = {}
+local topic_mode_state = {}
+
+abort_item = function(item)
+  abortgrab = true
+  if not item then
+    item = item_name
+  end
+  if item and not bad_items[item] then
+    io.stdout:write("Aborting item " .. tostring(item) .. ".\n")
+    io.stdout:flush()
+    bad_items[item] = true
+  end
+end
+
+read_file = function(file)
+  if file then
+    local f = io.open(file, "rb")
+    if not f then
+      return nil
+    end
+    local data = f:read("*all")
+    f:close()
+    return data
+  end
+  return nil
+end
+
+processed = function(url)
+  return downloaded[url] or addedtolist[url] or false
+end
+
+local function xml_escape(s)
+  s = tostring(s or "")
+  s = string.gsub(s, "&", "&amp;")
+  s = string.gsub(s, "<", "&lt;")
+  s = string.gsub(s, ">", "&gt;")
+  return s
+end
+
+local function build_get_topic_xml(forum_id, start_num, end_num, mode)
+  local parts = {
+    '<?xml version="1.0"?>',
+    '<methodCall><methodName>get_topic</methodName><params>',
+    '<param><value><string>' .. xml_escape(forum_id) .. '</string></value></param>',
+    '<param><value><int>' .. tostring(start_num) .. '</int></value></param>',
+    '<param><value><int>' .. tostring(end_num) .. '</int></value></param>',
+  }
+  if mode and mode ~= "" then
+    table.insert(parts, '<param><value><string>' .. xml_escape(mode) .. '</string></value></param>')
+  end
+  table.insert(parts, '</params></methodCall>')
+  return table.concat(parts)
+end
+
+local function build_get_thread_xml(topic_id, start_num, end_num)
+  return table.concat({
+    '<?xml version="1.0"?>',
+    '<methodCall><methodName>get_thread</methodName><params>',
+    '<param><value><string>' .. xml_escape(topic_id) .. '</string></value></param>',
+    '<param><value><int>' .. tostring(start_num) .. '</int></value></param>',
+    '<param><value><int>' .. tostring(end_num) .. '</int></value></param>',
+    '<param><value><boolean>1</boolean></value></param>',
+    '</params></methodCall>',
+  })
+end
+
+find_item = function(url)
+  local raw = item_map[url]
+  if not raw and string.sub(url, 1, 12) == "item-name://" then
+    raw = string.sub(url, 13)
+  end
+  if raw then
+    local api, fid = string.match(raw, "^forum:(.+)|(%d+)$")
+    if api and fid then
+      return {["type"] = "forum", ["api_url"] = api, ["value"] = fid, ["raw"] = raw}
+    end
+  end
+  return nil
+end
+
+set_item = function(url)
+  local found = find_item(url)
+  if found then
+    item_type = found["type"]
+    item_value = found["value"]
+    current_api_url = found["api_url"]
+    current_forum_id = found["value"]
+    if found["raw"] ~= item_name then
+      abortgrab = false
+      retry_url = false
+      item_name = found["raw"]
+      seen_topics = {}
+      topic_mode_state = {}
+      print("Archiving item " .. item_name)
+    end
+  end
+end
+
+allowed = function(url, parenturl)
+  if not url or string.match(url, "^mailto:") or string.match(url, "^javascript:") then
+    return false
+  end
+  return string.match(url, "^https?://") ~= nil
+end
+
+wget.callbacks.download_child_p = function(urlpos, parent, depth, start_url_parsed, iri, verdict, reason)
+  return false
+end
+
+local function post_xmlrpc(urls, api_url, xml_body)
+  table.insert(urls, {
+    url = api_url,
+    method = "POST",
+    body_data = xml_body,
+    headers = {["Content-Type"] = "text/xml"},
+  })
+end
+
+wget.callbacks.get_urls = function(file, url, is_css, iri)
+  local urls = {}
+  downloaded[url] = true
+  if abortgrab then
+    return urls
+  end
+
+  if current_api_url and url == current_api_url then
+    local body = read_file(file) or ""
+    if string.find(body, "<methodResponse>", 1, true) then
+      -- get_topic response
+      if string.find(body, "<name>topics</name>", 1, true) then
+        local total_topics = tonumber(string.match(body, "<name>total_topic_num</name>%s*<value>%s*<i[n4][^>]*>(%d+)</i[n4][^>]*>")) or 0
+        for struct_blk in string.gmatch(body, "<struct>(.-)</struct>") do
+          local is_moved = string.find(struct_blk, "<name>is_moved</name>%s*<value>%s*<boolean>1</boolean>", 1, false)
+          if not is_moved then
+            local tid = string.match(struct_blk, "<name>real_topic_id</name>%s*<value>%s*<string>([^<]+)</string>")
+                        or string.match(struct_blk, "<name>topic_id</name>%s*<value>%s*<string>([^<]+)</string>")
+            if tid and not seen_topics[tid] then
+              seen_topics[tid] = {start = 0}
+              post_xmlrpc(urls, current_api_url, build_get_thread_xml(tid, 0, PAGE_SIZE - 1))
+            end
+          end
+        end
+        -- Paginate current mode if needed
+        local mode_key = "mode_idx"
+        local st = topic_mode_state[mode_key]
+        if st and st.start + PAGE_SIZE < total_topics then
+          st.start = st.start + PAGE_SIZE
+          post_xmlrpc(urls, current_api_url, build_get_topic_xml(current_forum_id, st.start, st.start + PAGE_SIZE - 1, st.mode))
+        elseif st then
+          local next_modes = {TOP = "ANN", ANN = ""}
+          local nxt = next_modes[st.mode]
+          if nxt ~= nil then
+            topic_mode_state[mode_key] = {mode = nxt, start = 0}
+            post_xmlrpc(urls, current_api_url, build_get_topic_xml(current_forum_id, 0, PAGE_SIZE - 1, nxt))
+          end
+        end
+      -- get_thread response
+      elseif string.find(body, "<name>posts</name>", 1, true) then
+        local tid = string.match(body, "<name>topic_id</name>%s*<value>%s*<string>([^<]+)</string>")
+        local total_posts = tonumber(string.match(body, "<name>total_post_num</name>%s*<value>%s*<i[n4][^>]*>(%d+)</i[n4][^>]*>")) or 0
+        if tid and seen_topics[tid] then
+          local st = seen_topics[tid]
+          if st.start + PAGE_SIZE < total_posts then
+            st.start = st.start + PAGE_SIZE
+            post_xmlrpc(urls, current_api_url, build_get_thread_xml(tid, st.start, st.start + PAGE_SIZE - 1))
+          end
+        end
+        -- Publicly viewable attachments
+        for att in string.gmatch(body, "<struct>(.-)</struct>") do
+          if string.find(att, "<name>can_view_url</name>%s*<value>%s*<boolean>1</boolean>") then
+            local aurl = string.match(att, "<name>url</name>%s*<value>%s*<string>(https?://[^<]+)</string>")
+            if aurl and not processed(aurl) then
+              addedtolist[aurl] = true
+              table.insert(urls, {url = aurl})
+            end
+          end
+        end
+      end
+    else
+      -- Initial GET of mobiquo.php: seed get_topic starting with mode="TOP"
+      topic_mode_state["mode_idx"] = {mode = "TOP", start = 0}
+      post_xmlrpc(urls, current_api_url, build_get_topic_xml(current_forum_id, 0, PAGE_SIZE - 1, "TOP"))
+    end
+  end
+
+  return urls
+end
+
+wget.callbacks.write_to_warc = function(url, http_stat)
+  local status_code = http_stat["statcode"]
+  local url_str = url["url"]
+  set_item(url_str)
+  if not item_name then
+    abort_item()
+    return false
+  end
+
+  if status_code == 429 or status_code >= 500 or status_code == 0 then
+    retry_url = true
+    return false
+  end
+  if status_code ~= 200 then
+    return false
+  end
+
+  -- Do not record the dummy GET of mobiquo.php; only XML-RPC POST responses and attachments
+  if current_api_url and url_str == current_api_url then
+    local body = read_file(http_stat["local_file"]) or ""
+    if not string.find(body, "<methodResponse>", 1, true) then
+      return false
+    end
+  end
+
+  retry_url = false
+  return true
+end
+
+wget.callbacks.httploop_result = function(url, err, http_stat)
+  local status_code = http_stat["statcode"]
+  local url_str = url["url"]
+  if killgrab then
+    return wget.actions.ABORT
+  end
+  if string.sub(url_str, 1, 12) == "item-name://" then
+    set_item(url_str)
+    return wget.actions.ABORT
+  end
+  set_item(url_str)
+  if abortgrab then
+    return wget.actions.ABORT
+  end
+  if retry_url or status_code == 0 or status_code == 429 or status_code >= 500 then
+    retry_url = false
+    os.execute("sleep 3")
+    abort_item()
+    return wget.actions.ABORT
+  end
+  downloaded[url_str] = true
+  return wget.actions.NOTHING
+end
+
+wget.callbacks.finish = function(start_time, end_time, wall_time, numurls, total_downloaded_bytes, total_multi_items)
+  local bad_items_file = item_dir .. "/" .. warc_file_base .. "_bad-items.txt"
+  local f = io.open(bad_items_file, "w")
+  if f then
+    for k, _ in pairs(bad_items) do
+      f:write(k .. "\n")
+    end
+    f:close()
+  end
+end
+
+wget.callbacks.before_exit = function(exit_status, exit_status_string)
+  if killgrab then
+    return wget.exits.IO_FAIL
+  end
+  return exit_status
+end
