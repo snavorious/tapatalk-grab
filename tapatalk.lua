@@ -152,6 +152,42 @@ wget.callbacks.download_child_p = function(urlpos, parent, depth, start_url_pars
   return false
 end
 
+local ok_b64, basexx = pcall(require, "basexx")
+
+local function decode_b64(s)
+  if ok_b64 and basexx and basexx.from_base64 then
+    local ok_dec, res = pcall(basexx.from_base64, s)
+    if ok_dec and res then
+      return res
+    end
+  end
+  return nil
+end
+
+local function extract_balanced_structs(xml)
+  local out = {}
+  local stack = {}
+  local pos = 1
+  local n = #xml
+  while pos <= n do
+    local s_idx = string.find(xml, "<struct>", pos, true)
+    local e_idx = string.find(xml, "</struct>", pos, true)
+    if not s_idx and not e_idx then
+      break
+    elseif s_idx and (not e_idx or s_idx < e_idx) then
+      table.insert(stack, s_idx)
+      pos = s_idx + 8
+    else
+      if #stack > 0 then
+        local start_i = table.remove(stack)
+        table.insert(out, string.sub(xml, start_i, e_idx + 8))
+      end
+      pos = e_idx + 9
+    end
+  end
+  return out
+end
+
 local function post_xmlrpc(urls, api_url, xml_body)
   table.insert(urls, {
     url = api_url,
@@ -171,17 +207,21 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   if current_api_url and url == current_api_url then
     local body = read_file(file) or ""
     if string.find(body, "<methodResponse>", 1, true) then
+      local api_host = string.match(current_api_url, "^https?://([^/:]+)")
       -- get_topic response
       if string.find(body, "<name>topics</name>", 1, true) then
         local total_topics = tonumber(string.match(body, "<name>total_topic_num</name>%s*<value>%s*<i[n4][^>]*>(%d+)</i[n4][^>]*>")) or 0
-        for struct_blk in string.gmatch(body, "<struct>(.-)</struct>") do
-          local is_moved = string.find(struct_blk, "<name>is_moved</name>%s*<value>%s*<boolean>1</boolean>", 1, false)
-          if not is_moved then
-            local tid = string.match(struct_blk, "<name>real_topic_id</name>%s*<value>%s*<string>([^<]+)</string>")
-                        or string.match(struct_blk, "<name>topic_id</name>%s*<value>%s*<string>([^<]+)</string>")
-            if tid and not seen_topics[tid] then
-              seen_topics[tid] = {start = 0}
-              post_xmlrpc(urls, current_api_url, build_get_thread_xml(tid, 0, PAGE_SIZE - 1))
+        local topics_blk = string.match(body, "<name>topics</name>%s*<value>%s*<array>%s*<data>(.-)</data>%s*</array>") or body
+        for _, struct_blk in ipairs(extract_balanced_structs(topics_blk)) do
+          if string.find(struct_blk, "<name>topic_id</name>", 1, true) or string.find(struct_blk, "<name>real_topic_id</name>", 1, true) then
+            local is_moved = string.find(struct_blk, "<name>is_moved</name>%s*<value>%s*<boolean>1</boolean>", 1, false)
+            if not is_moved then
+              local tid = string.match(struct_blk, "<name>real_topic_id</name>%s*<value>%s*<string>([^<]+)</string>")
+                          or string.match(struct_blk, "<name>topic_id</name>%s*<value>%s*<string>([^<]+)</string>")
+              if tid and not seen_topics[tid] then
+                seen_topics[tid] = {start = 0}
+                post_xmlrpc(urls, current_api_url, build_get_thread_xml(tid, 0, PAGE_SIZE - 1))
+              end
             end
           end
         end
@@ -210,8 +250,18 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
             post_xmlrpc(urls, current_api_url, build_get_thread_xml(tid, st.start, st.start + PAGE_SIZE - 1))
           end
         end
-        -- Publicly viewable attachments
-        for att in string.gmatch(body, "<struct>(.-)</struct>") do
+        -- Outlinks from decoded base64 post_content and plain strings
+        for b64 in string.gmatch(body, "<name>post_content</name>%s*<value>%s*<base64>([^<]+)</base64>") do
+          local dec = decode_b64(b64)
+          if dec then
+            extract_outlinks(dec, api_host)
+          end
+        end
+        for txt in string.gmatch(body, "<name>post_content</name>%s*<value>%s*<string>([^<]+)</string>") do
+          extract_outlinks(txt, api_host)
+        end
+        -- Publicly viewable attachments (balanced structs handle nested XML-RPC structures)
+        for _, att in ipairs(extract_balanced_structs(body)) do
           if string.find(att, "<name>can_view_url</name>%s*<value>%s*<boolean>1</boolean>") then
             local aurl = string.match(att, "<name>url</name>%s*<value>%s*<string>(https?://[^<]+)</string>")
             if aurl and not processed(aurl) then
