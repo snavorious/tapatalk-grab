@@ -264,9 +264,12 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
         for _, att in ipairs(extract_balanced_structs(body)) do
           if string.find(att, "<name>can_view_url</name>%s*<value>%s*<boolean>1</boolean>") then
             local aurl = string.match(att, "<name>url</name>%s*<value>%s*<string>(https?://[^<]+)</string>")
-            if aurl and not processed(aurl) then
-              addedtolist[aurl] = true
-              table.insert(urls, {url = aurl})
+            if aurl then
+              aurl = string.gsub(string.gsub(aurl, "&amp;", "&"), " ", "%%20")
+              if not processed(aurl) then
+                addedtolist[aurl] = true
+                table.insert(urls, {url = aurl})
+              end
             end
           end
         end

@@ -99,7 +99,7 @@ LUA_SCRIPT = 'tapatalk.lua'
 USER_AGENT = 'Tapatalk/4.9.8 (iPhone; iOS 14.0; tapatalk-grab/0.1)'
 USE_IMPERSONATE = False
 WAIT_SECONDS = 0.5
-EXTRA_WGET_ARGS = []
+EXTRA_WGET_ARGS = ['--header', 'Content-Type: text/xml']
 
 
 class CheckIP(SimpleTask):
